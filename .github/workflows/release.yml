@@ -1,15 +1,54 @@
 name: publish release version
 
 on:
+  workflow_dispatch: {}
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - name: Compute the next fork tag (v<upstream-version>-NN)
+        id: tag
+        run: |
+          BASE="v$(node -p "require('./package.json').version")"
+          # find existing fork tags for this upstream version and take the next number
+          git fetch --tags --quiet origin
+          LAST=$(git tag -l "${BASE}-*" | sed "s/^${BASE}-//" | sort -n | tail -1)
+          if [ -z "$LAST" ]; then
+            NEXT=1
+          else
+            NEXT=$((LAST + 1))
+          fi
+          TAG="${BASE}-$(printf '%02d' "$NEXT")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Upstream base: $BASE, last fork tag suffix: ${LAST:-none} -> publishing $TAG"
+      - name: Push the tag
+        run: |
+          git config user.name "Temaz-epam"
+          git config user.email "41021462+Temaz-epam@users.noreply.github.com"
+          git tag "${{ steps.tag.outputs.tag }}"
+          git push origin "${{ steps.tag.outputs.tag }}"
+
+  build:
+    needs: [prepare]
+    if: always() && !failure() && !cancelled()
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref }}
       - uses: pnpm/action-setup@v4
         with:
           version: 9.14.4
@@ -21,8 +60,10 @@ jobs:
         run: |
           node -e '
             const expected = "v" + require("./package.json").version;
-            if (process.env.GITHUB_REF_NAME !== expected) {
-              throw new Error(`Release tag must be ${expected}`);
+            const tag = process.env.RELEASE_TAG;
+            // plain upstream tag (vX.Y.Z) or a fork increment (vX.Y.Z-NN)
+            if (tag !== expected && !new RegExp("^" + expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "-\\d{2}$").test(tag)) {
+              throw new Error(`Release tag must be ${expected} or ${expected}-NN, got ${tag}`);
             }
           '
       - run: pnpm install
@@ -55,6 +96,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       upload_url: ${{ steps.create-release.outputs.upload_url }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - name: Extract Release Notes
@@ -62,15 +105,15 @@ jobs:
         shell: bash
         run: |
           LOG_FILE="CHANGELOG.md"
-          
+
           if [ -f "$LOG_FILE" ]; then
             # 使用 awk 提取：从第一个 "## " 后面开始，直到遇到下一个 "## " 停止
             # 这里的逻辑假设最新日志在文件最上方
             NOTES=$(awk '/^## / {if (p) exit; p=1; next} p' "$LOG_FILE")
           else
-            NOTES="Release ${{ github.ref }}"
+            NOTES="Release ${RELEASE_TAG}"
           fi
-          
+
           # 处理多行文本并写入 GITHUB_OUTPUT
           {
             echo "body<<EOF"
@@ -83,8 +126,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          release_name: Release ${{ env.RELEASE_TAG }}
           body: ${{ steps.extract_notes.outputs.body }}
           draft: false
           prerelease: false
@@ -102,6 +145,8 @@ jobs:
           - edge-lite
           - firefox-lite
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -114,5 +159,5 @@ jobs:
         with:
           upload_url: ${{ needs.create-release.outputs.upload_url }}
           asset_path: ./build/${{ matrix.client }}.zip
-          asset_name: kiss-translator_${{ github.ref_name }}_${{ matrix.client }}.zip
+          asset_name: kiss-translator_${{ env.RELEASE_TAG }}_${{ matrix.client }}.zip
           asset_content_type: application/zip
